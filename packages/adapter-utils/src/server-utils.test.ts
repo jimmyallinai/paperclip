@@ -840,6 +840,31 @@ describe("runChildProcess", () => {
     expect(result.stdout).toBe("done");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "settles on exit when a background child keeps stdout open",
+    async () => {
+      for (const timeoutSec of [5, 0]) {
+        const startedAt = Date.now();
+        const result = await runChildProcess(
+          randomUUID(),
+          "/bin/sh",
+          ["-c", "sleep 3 & echo ok"],
+          {
+            cwd: process.cwd(),
+            env: {},
+            timeoutSec,
+            graceSec: 1,
+            onLog: async () => {},
+          },
+        );
+        expect(Date.now() - startedAt).toBeLessThan(2_500);
+        expect(result.exitCode).toBe(0);
+        expect(result.timedOut).toBe(false);
+        expect(result.stdout).toContain("ok");
+      }
+    },
+  );
+
   it("waits for onSpawn before sending stdin to the child", async () => {
     const spawnDelayMs = 150;
     const startedAt = Date.now();

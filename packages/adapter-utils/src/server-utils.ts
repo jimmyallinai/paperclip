@@ -168,6 +168,7 @@ export const runningProcesses: Map<string, RunningProcess> =
 export const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 export const MAX_EXCERPT_BYTES = 32 * 1024;
 const TERMINAL_RESULT_SCAN_OVERLAP_CHARS = 64 * 1024;
+const EXIT_PIPE_GRACE_MS = 1_000;
 export { resolvePaperclipInstanceRootForAdapter } from "./instance-root.js";
 const SENSITIVE_ENV_KEY =
   /(key|token|secret|password|passwd|authorization|cookie)/i;
@@ -5114,6 +5115,8 @@ export async function runChildProcess(
         let terminalCleanupKillTimer: NodeJS.Timeout | null = null;
         let terminalResultStdoutScanOffset = 0;
         let terminalResultStderrScanOffset = 0;
+        let settled = false;
+        let exitPipeGraceTimer: NodeJS.Timeout | null = null;
 
         const clearTerminalCleanupTimers = () => {
           if (terminalCleanupTimer) clearTimeout(terminalCleanupTimer);
@@ -5195,6 +5198,70 @@ export async function runChildProcess(
               }, opts.timeoutSec * 1000)
             : null;
 
+        const settle = (
+          code: number | null,
+          signal: NodeJS.Signals | null,
+        ) => {
+          if (settled) return;
+          settled = true;
+          if (timeout) clearTimeout(timeout);
+          if (exitPipeGraceTimer) clearTimeout(exitPipeGraceTimer);
+          exitPipeGraceTimer = null;
+          clearTerminalCleanupTimers();
+          runningProcesses.delete(runId);
+          void logChain.finally(() => {
+            void Promise.resolve()
+              .then(() => target.cleanup?.())
+              .finally(() => {
+                resolve({
+                  exitCode: code,
+                  signal,
+                  timedOut,
+                  stdout,
+                  stderr,
+                  pid: child.pid ?? null,
+                  startedAt,
+                  terminalResultCleanup: terminalCleanupStarted
+                    ? {
+                        kind: "terminal_result_cleanup",
+                        stopped: true,
+                        stopReason: UNMANAGED_BACKGROUND_TASK_STOP_REASON,
+                        reason: UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
+                        terminalResultSeen,
+                        signal: terminalCleanupSignal,
+                        forceKilled: terminalCleanupForceKilled,
+                      }
+                    : null,
+                });
+              });
+          });
+        };
+
+        const armExitPipeGrace = (
+          code: number | null,
+          signal: NodeJS.Signals | null,
+          delayMs: number,
+          drainChecksLeft: number,
+        ) => {
+          exitPipeGraceTimer = setTimeout(() => {
+            exitPipeGraceTimer = null;
+            if (settled) return;
+            if (opts.terminalResultCleanup && terminalResultSeen) return;
+            const buffered =
+              (child.stdout?.readableLength ?? 0) +
+              (child.stderr?.readableLength ?? 0);
+            if (buffered > 0 && drainChecksLeft > 0) {
+              resumeReadable(child.stdout);
+              resumeReadable(child.stderr);
+              armExitPipeGrace(code, signal, 100, drainChecksLeft - 1);
+              return;
+            }
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            settle(code, signal);
+          }, delayMs);
+        };
+
         child.stdout?.on("data", (chunk: unknown) => {
           const readable = child.stdout;
           if (!readable) return;
@@ -5261,7 +5328,11 @@ export async function runChildProcess(
         }
 
         child.on("error", (err: Error) => {
+          if (settled) return;
+          settled = true;
           if (timeout) clearTimeout(timeout);
+          if (exitPipeGraceTimer) clearTimeout(exitPipeGraceTimer);
+          exitPipeGraceTimer = null;
           clearTerminalCleanupTimers();
           runningProcesses.delete(runId);
           void target.cleanup?.();
@@ -5274,42 +5345,20 @@ export async function runChildProcess(
           reject(new Error(msg));
         });
 
-        child.on("exit", () => {
-          maybeArmTerminalResultCleanup();
-        });
+        child.on(
+          "exit",
+          (code: number | null, signal: NodeJS.Signals | null) => {
+            if (timeout) clearTimeout(timeout);
+            maybeArmTerminalResultCleanup();
+            if (settled || exitPipeGraceTimer) return;
+            armExitPipeGrace(code, signal, EXIT_PIPE_GRACE_MS, 50);
+          },
+        );
 
         child.on(
           "close",
           (code: number | null, signal: NodeJS.Signals | null) => {
-            if (timeout) clearTimeout(timeout);
-            clearTerminalCleanupTimers();
-            runningProcesses.delete(runId);
-            void logChain.finally(() => {
-              void Promise.resolve()
-                .then(() => target.cleanup?.())
-                .finally(() => {
-                  resolve({
-                    exitCode: code,
-                    signal,
-                    timedOut,
-                    stdout,
-                    stderr,
-                    pid: child.pid ?? null,
-                    startedAt,
-                    terminalResultCleanup: terminalCleanupStarted
-                      ? {
-                          kind: "terminal_result_cleanup",
-                          stopped: true,
-                          stopReason: UNMANAGED_BACKGROUND_TASK_STOP_REASON,
-                          reason: UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
-                          terminalResultSeen,
-                          signal: terminalCleanupSignal,
-                          forceKilled: terminalCleanupForceKilled,
-                        }
-                      : null,
-                  });
-                });
-            });
+            settle(code, signal);
           },
         );
       })
